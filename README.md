@@ -29,6 +29,7 @@ All work produced is open source. More information can be found in the GitHub re
 ---
 
 ## Visual Demo
+Live Site : https://d2yih3q3givs21.cloudfront.net/
 
 ![User Interface Demo](./docs/media/user-interface.gif)
 
