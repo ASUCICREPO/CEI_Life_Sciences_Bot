@@ -10,7 +10,7 @@ from analysis.nodes import analyze, compare, confirm_scope, gather, report, scop
 from analysis.state import AnalysisType, Comparison, ComparisonsOutput, GatherQueries, ScopeProposal
 from shared.schemas.citation import Citation, SourceType
 from shared.schemas.response_blocks import ProseBlock, ResponseDocument, ResponseSection
-from shared.tools.base import DataSourceResult
+from shared.tools.base import DataSourceResult, SourceUnavailableError
 from shared.tools.hitl.inline_functions import build_scope_confirmation_surface
 
 
@@ -624,3 +624,157 @@ def test_gather_calls_web_search_when_enabled_and_builds_web_citations(monkeypat
     assert citation.title == "News"
     assert citation.relevant_passage == "latest update"
     assert citation.authors is None and citation.year is None
+
+
+# -- gather: a denied/failed source degrades the turn instead of ending it (B116) ------------
+
+
+def test_gather_records_unavailable_source_and_continues(monkeypatch) -> None:
+    raw = AIMessage(content="")
+    structured_model = Mock()
+    structured_model.invoke.return_value = {"parsed": GatherQueries(source_queries={}), "raw": raw}
+    model = Mock()
+    model.with_structured_output.return_value = structured_model
+    monkeypatch.setattr("analysis.nodes.get_model", lambda *a, **k: model)
+
+    pubmed_tool = Mock(source_type=SourceType.PUBMED)
+    pubmed_tool.invoke.side_effect = SourceUnavailableError(
+        "denied", source_type=SourceType.PUBMED, reason="denied"
+    )
+    openfda_tool = Mock(source_type=SourceType.OPENFDA)
+    openfda_tool.invoke.return_value = _result(SourceType.OPENFDA)
+    monkeypatch.setattr("analysis.nodes.ALL_DATA_SOURCE_TOOLS", [pubmed_tool, openfda_tool])
+    monkeypatch.setattr("analysis.nodes.retrieve_attachments", lambda *a, **k: None)
+
+    state = {
+        "analysis_type": AnalysisType.LEGAL_LANDSCAPE,  # includes both openfda and pubmed in its source map
+        "query": "legal landscape for Acme",
+        "competitors": [],
+        "market": None,
+        "jurisdiction": "US",
+        "focal_entity": "Acme",
+    }
+    result = gather(state)
+
+    assert result["unavailable_sources"] == [{"source": "PubMed", "reason": "denied"}]
+    source_types = {r.source_type for r in result["retrieved_results"]}
+    assert source_types == {SourceType.OPENFDA}
+
+
+# -- compare/report: an availability note is added to the model prompts (B116) ----------------
+
+
+def test_compare_system_prompt_includes_availability_note(monkeypatch) -> None:
+    captured: dict = {}
+
+    def _structured_invoke(messages):
+        captured["system_prompt"] = messages[0]["content"]
+        return {"parsed": ComparisonsOutput(comparisons=[]), "raw": None, "parsing_error": None}
+
+    structured_model = Mock()
+    structured_model.invoke.side_effect = _structured_invoke
+    model = Mock()
+    model.with_structured_output.return_value = structured_model
+    monkeypatch.setattr("analysis.nodes.get_model", lambda *a, **k: model)
+
+    state = {
+        "analysis_type": AnalysisType.COMPETITOR,
+        "mode": "science",
+        "competitors": ["Acme Bio"],
+        "focal_entity": "Our Co",
+        "findings": [],
+        "unavailable_sources": [{"source": "PubMed", "reason": "denied"}],
+    }
+    compare(state)
+
+    assert "Source availability" in captured["system_prompt"]
+    assert "PubMed" in captured["system_prompt"]
+
+
+def test_report_system_prompt_includes_availability_note(monkeypatch) -> None:
+    structured_model = Mock()
+    structured_model.invoke.return_value = {"parsed": None, "raw": None, "parsing_error": "n/a"}
+    captured: dict = {}
+
+    def _get_model(*a, **k):
+        m = Mock()
+        m.with_structured_output.return_value = structured_model
+
+        def _plain_invoke(messages):
+            captured["system_prompt"] = messages[0]["content"]
+            return AIMessage(content="Final report.")
+
+        m.invoke = _plain_invoke
+        return m
+
+    monkeypatch.setattr("analysis.nodes.get_model", _get_model)
+
+    state = {
+        "mode": "science",
+        "analysis_type": AnalysisType.COMPETITOR,
+        "query": "Analyze Our Co vs Acme Bio",
+        "retrieved_results": [],
+        "comparisons": [],
+        "competitors": ["Acme Bio"],
+        "focal_entity": "Our Co",
+        "unavailable_sources": [{"source": "PubMed", "reason": "denied"}],
+    }
+    result = report(state)
+
+    assert result["report"] == "Final report."
+    assert "Source availability" in captured["system_prompt"]
+    assert "PubMed" in captured["system_prompt"]
+
+
+def test_report_never_empty_falls_back_to_evidence_digest(monkeypatch) -> None:
+    structured_model = Mock()
+    structured_model.invoke.return_value = {"parsed": None, "raw": None, "parsing_error": "n/a"}
+
+    def _get_model(*a, **k):
+        m = Mock()
+        m.with_structured_output.return_value = structured_model
+        m.invoke.return_value = AIMessage(content="")  # the model returned nothing, both tries
+        return m
+
+    monkeypatch.setattr("analysis.nodes.get_model", _get_model)
+
+    state = {
+        "mode": "science",
+        "analysis_type": AnalysisType.COMPETITOR,
+        "query": "Analyze Our Co vs Acme Bio",
+        "retrieved_results": [_result(SourceType.PUBMED)],
+        "comparisons": [],
+        "competitors": ["Acme Bio"],
+        "focal_entity": "Our Co",
+    }
+    result = report(state)
+
+    assert result["report"]  # never empty
+    assert "did not return a written answer" in result["report"]
+    assert "PMID:1" in result["report"]
+
+
+def test_report_never_empty_without_evidence_uses_short_message(monkeypatch) -> None:
+    structured_model = Mock()
+    structured_model.invoke.return_value = {"parsed": None, "raw": None, "parsing_error": "n/a"}
+
+    def _get_model(*a, **k):
+        m = Mock()
+        m.with_structured_output.return_value = structured_model
+        m.invoke.return_value = AIMessage(content="")
+        return m
+
+    monkeypatch.setattr("analysis.nodes.get_model", _get_model)
+
+    state = {
+        "mode": "science",
+        "analysis_type": AnalysisType.COMPETITOR,
+        "query": "Analyze Our Co vs Acme Bio",
+        "retrieved_results": [],
+        "comparisons": [],
+        "competitors": ["Acme Bio"],
+        "focal_entity": "Our Co",
+    }
+    result = report(state)
+
+    assert result["report"] == "The model did not return an analysis. Try again."

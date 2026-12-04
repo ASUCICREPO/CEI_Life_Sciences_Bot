@@ -8,9 +8,13 @@ from langchain_core.messages import SystemMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
 
 from shared.runtime.guarded_input import guard_human_messages
-from shared.tools.data_sources import TOOLS_BY_SOURCE_ID
+# ADR: rename on import | this module's own SourceUnavailableError (below) means "no tool agent
+# profile for this source id"; the shared one means "a Gateway call for this source was denied/failed".
+from shared.tools.base import GatewayUnavailableError
+from shared.tools.base import SourceUnavailableError as GatewayCallUnavailableError
+from shared.tools.data_sources import SUBSTITUTE_SOURCES, TOOLS_BY_SOURCE_ID, source_label
 from shared.utils import get_model
-from tool_agent.profile import Profile
+from tool_agent.profile import Profile, source_type_for
 from tool_agent.state import ToolAgentState
 
 MAX_TOOL_ROUNDS = 3
@@ -19,6 +23,16 @@ MAX_RESULT_CHARS = 80_000
 
 class SourceUnavailableError(RuntimeError):
     pass
+
+
+def unavailable_source_message(source_id: str | None) -> str:
+    """B116: never a dead end -- name real substitutes, never setup/configuration guidance."""
+    source_type = source_type_for(source_id) if source_id else None
+    substitutes = SUBSTITUTE_SOURCES.get(source_type, ()) if source_type is not None else ()
+    if not substitutes:
+        return "This source is not available right now."
+    names = ", ".join(source_label(candidate) for candidate in substitutes)
+    return f"This source is not available right now. Similar sources you can use: {names}."
 
 
 def source_tool(profile: Profile):
@@ -62,6 +76,9 @@ def compile_graph(profile: Profile, checkpointer, *, model=None, tool=None):
                 try:
                     result = await selected.ainvoke(call["args"])
                     content = json.dumps(result, ensure_ascii=False, default=str)[:MAX_RESULT_CHARS]
+                except (GatewayCallUnavailableError, GatewayUnavailableError):
+                    # B116: a denied/failed Gateway call is not a dead end -- name substitutes.
+                    content = unavailable_source_message(profile.source_id)
                 except Exception:
                     content = "The selected source could not complete the request."
             messages.append(ToolMessage(content=content, tool_call_id=call["id"]))

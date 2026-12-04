@@ -133,6 +133,7 @@ def _initial_state(
         "session_id": session_id,
         "query": prompt,
         "analysis_type": parsed_type,
+        "unavailable_sources": None,  # B116: reset the per-turn notice list
         "competitors": [],
         "market": None,
         "jurisdiction": None,
@@ -160,6 +161,7 @@ def _completed_result(session_id: str, result: Dict[str, Any]) -> Dict[str, Any]
                 surface_id="analysis-final",
                 retrieved_results=result.get("retrieved_results", []),
                 document=result.get("response_document"),
+                unavailable_sources=result.get("unavailable_sources"),
             ).model_dump(mode="json"),
         )
 
@@ -172,6 +174,7 @@ def _completed_result(session_id: str, result: Dict[str, Any]) -> Dict[str, Any]
             surface_id="analysis-final",
             retrieved_results=result.get("retrieved_results", []),
             document=result.get("response_document"),
+            unavailable_sources=result.get("unavailable_sources"),
         ).model_dump(mode="json"),
         trace_text=trace_text,
     )

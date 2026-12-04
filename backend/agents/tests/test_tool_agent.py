@@ -5,10 +5,12 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
 from shared.runtime.identity import UnauthenticatedError
+from shared.schemas.citation import SourceType
+from shared.tools.base import SourceUnavailableError as GatewayCallUnavailableError
 from shared.tools.data_sources import TOOLS_BY_SOURCE_ID
-from tool_agent.graph import SourceUnavailableError, compile_graph, source_tool
+from tool_agent.graph import SourceUnavailableError, compile_graph, source_tool, unavailable_source_message
 from tool_agent.main import authorize_grant, source_thread
-from tool_agent.profile import SOURCE_IDS, load_profile
+from tool_agent.profile import SOURCE_IDS, load_profile, source_type_for
 from tool_agent.ncbi_tools import ncbi_tools
 
 
@@ -100,6 +102,45 @@ async def test_ncbi_graph_rejects_other_source_tools(monkeypatch):
                                  {"configurable": {"thread_id": "ncbi-session"}})
     assert taxonomy.calls == [{"query": "x"}] and sequence.calls == []
     assert "rejected" in result["messages"][-3].content
+
+
+#  ── B116: a dead-end source reply names real substitutes instead ───────────
+
+
+def test_source_type_for_known_and_unknown_ids():
+    assert source_type_for("pubmed") is SourceType.PUBMED
+    assert source_type_for("ncbi") is None  # no single SourceType -- several NCBI tools
+    assert source_type_for("not-a-real-source") is None
+
+
+def test_unavailable_source_message_lists_substitutes():
+    message = unavailable_source_message("pubmed")
+    assert message == (
+        "This source is not available right now. Similar sources you can use: bioRxiv, medRxiv."
+    )
+
+
+def test_unavailable_source_message_unknown_id_has_no_substitutes():
+    assert unavailable_source_message("not-a-real-source") == "This source is not available right now."
+    assert unavailable_source_message(None) == "This source is not available right now."
+
+
+@pytest.mark.asyncio
+async def test_execute_reports_substitutes_on_gateway_denial():
+    class DenyingTool:
+        name = "pubmed"
+
+        async def ainvoke(self, args):
+            raise GatewayCallUnavailableError("denied", source_type=SourceType.PUBMED, reason="denied")
+
+    tool = DenyingTool()
+    model = FakeModel("pubmed")
+    graph = compile_graph(load_profile("pubmed"), InMemorySaver(), model=model, tool=tool)
+    result = await graph.ainvoke({"messages": [HumanMessage(content="question")], "tool_rounds": 0},
+                                 {"configurable": {"thread_id": "session-deny"}})
+    tool_message = result["messages"][-2]
+    assert "Similar sources you can use" in tool_message.content
+    assert "bioRxiv" in tool_message.content
 
 
 def test_grant_must_match_user_session_and_exact_source():

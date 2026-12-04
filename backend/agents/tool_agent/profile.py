@@ -5,10 +5,21 @@ from pathlib import Path
 
 import yaml
 
+from shared.schemas.citation import SourceType
 from shared.tools.data_sources import TOOLS_BY_SOURCE_ID
 
 SOURCE_IDS = frozenset(TOOLS_BY_SOURCE_ID) | {"ncbi"}
 _PROFILES = Path(__file__).parent / "profiles"
+
+
+def source_type_for(source_id: str) -> SourceType | None:
+    """The `SourceType` for a known Gateway-backed profile id.
+
+    `None` for an unknown id, or for "ncbi" (no single `SourceType` -- it maps to several
+    NCBI tools, see `ncbi_tools.py`). B116: lets a dead-end message name real substitutes.
+    """
+    tool = TOOLS_BY_SOURCE_ID.get(source_id)
+    return tool.source_type if tool is not None else None
 
 
 @dataclass(frozen=True)
