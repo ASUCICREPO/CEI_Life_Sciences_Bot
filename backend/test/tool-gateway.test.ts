@@ -223,6 +223,17 @@ describe('ToolGateway (F4)', () => {
         .flatMap((p) => p.PolicyDocument.Statement);
       const actions = statements.flatMap((s: any) => (Array.isArray(s.Action) ? s.Action : [s.Action]));
       expect(actions).toContain('bedrock-agentcore:InvokeWebSearch');
+
+      // The connector checks InvokeWebSearch against the AWS-owned tool ARN only; a grant on
+      // gateway/* or the policy engine gave "Execution role is not authorized for connector web-search".
+      const webSearchGrants = statements.filter((s: any) =>
+        (Array.isArray(s.Action) ? s.Action : [s.Action]).includes('bedrock-agentcore:InvokeWebSearch'));
+      expect(webSearchGrants).toHaveLength(1);
+      expect(webSearchGrants[0].Action).toBe('bedrock-agentcore:InvokeWebSearch');
+      const resource = JSON.stringify(webSearchGrants[0].Resource);
+      expect(resource).toMatch(/:bedrock-agentcore:.*:aws:tool\/web-search\.v1/);
+      expect(resource).not.toContain('gateway/');
+      expect(resource).not.toContain('PolicyEngine');
     });
 
     it('sets CEI_WEB_SEARCH_ENABLED on the agent runtimes to match the config value', () => {
