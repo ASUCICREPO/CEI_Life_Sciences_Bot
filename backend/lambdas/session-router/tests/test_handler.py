@@ -192,12 +192,51 @@ def test_free_text_low_confidence_stores_pending_choice_without_a_lease_or_token
     assert stored["ExpressionAttributeValues"][":surface_id"] == f"router-choice-{RUN}"
 
 
-def test_classifier_failure_fails_closed_without_routing(deps, monkeypatch):
+def test_classifier_failure_falls_back_to_research(deps, monkeypatch, caplog):
     _, _, leases, issue = deps
     monkeypatch.setattr(router, "classify", Mock(side_effect=ClassificationError("model unavailable")))
     reply = router.handler(free_text_event(), None)
-    assert reply["status"] == 503
+    assert reply["status"] == 200
+    assert reply["agent"] == "research" and reply["runtime_url"] == "https://example.invalid/research"
+    assert "choice_required" not in reply
+    leases.acquire.assert_called_once()
+    issue.assert_called_once()
+    assert '"outcome": "fallback"' in caplog.text and '"error_type": "ClassificationError"' in caplog.text
+    router.runs_table().update_item.assert_not_called()
+
+
+def test_bedrock_validation_exception_falls_back_to_research(deps, monkeypatch, caplog):
+    # 2026-12-01: ValidationException from Converse returned 503 to the user. Now it routes to Research.
+    _, _, leases, issue = deps
+    error = ClientError({"Error": {"Code": "ValidationException", "Message": "model detail"}}, "Converse")
+    monkeypatch.setattr(router, "classify", Mock(side_effect=error))
+    reply = router.handler(free_text_event(), None)
+    assert reply["status"] == 200 and reply["agent"] == "research" and reply["gateway_token"] == "gateway-token"
+    assert '"stage": "classify", "outcome": "fallback"' in caplog.text
+    assert '"aws_error_code": "ValidationException"' in caplog.text
+    assert "model detail" not in caplog.text and "a free-text question" not in caplog.text
+
+
+def test_bedrock_transport_error_falls_back_to_research(deps, monkeypatch):
+    from botocore.exceptions import EndpointConnectionError
+    monkeypatch.setattr(router, "classify", Mock(side_effect=EndpointConnectionError(endpoint_url="https://x")))
+    reply = router.handler(free_text_event(), None)
+    assert reply["status"] == 200 and reply["agent"] == "research"
+
+
+def test_fallback_still_fails_closed_without_a_research_runtime(deps, monkeypatch):
+    _, _, leases, issue = deps
+    monkeypatch.delenv("RESEARCH_RUNTIME_URL")
+    monkeypatch.setattr(router, "classify", Mock(side_effect=ClassificationError("model unavailable")))
+    assert router.handler(free_text_event(), None)["status"] == 503
     leases.acquire.assert_not_called()
+    issue.assert_not_called()
+
+
+def test_unexpected_classifier_bug_is_not_masked_by_the_fallback(deps, monkeypatch):
+    _, _, leases, issue = deps
+    monkeypatch.setattr(router, "classify", Mock(side_effect=KeyError("bug")))
+    assert router.handler(free_text_event(), None)["status"] == 503
     issue.assert_not_called()
 
 
