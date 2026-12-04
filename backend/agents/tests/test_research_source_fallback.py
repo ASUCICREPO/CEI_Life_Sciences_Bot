@@ -202,6 +202,10 @@ def test_triage_parsed_none_does_not_crash(monkeypatch):
     structured.invoke.return_value = {"parsed": None, "raw": raw, "parsing_error": "no tool call"}
     model = Mock()
     model.with_structured_output.return_value = structured
+    # Fix: a forced-tool_choice retry calls model_copy() before re-binding with_structured_output;
+    # a plain Mock's auto-generated model_copy would return an unconfigured child Mock instead of
+    # one that still fails the same way, so return the same mock -- same behavior, retried once.
+    model.model_copy.return_value = model
     monkeypatch.setattr("research.nodes.get_model", lambda **_: model)
 
     result = triage({"messages": [HumanMessage(content="anything")]})

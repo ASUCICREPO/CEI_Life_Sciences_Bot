@@ -67,6 +67,18 @@ def _json_from_text(raw: AIMessage | None) -> dict[str, Any] | None:
 # (Opus 5.5); remembering the id avoids a failed round trip on every later structured call.
 _AUTO_TOOL_CHOICE_MODELS: set[str] = set()
 
+# ADR: model ids learned at runtime to need a forced tool_choice | langchain_aws has no capability
+# entry for some models (a brand-new provider/model, e.g. Amazon Ergo) and defaults to sending no
+# tool_choice at all; such a model can reply with plain prose instead of the tool call -- with no
+# error to catch, only a result with no tool call. Remembering the id skips straight to forcing it.
+_FORCE_TOOL_CHOICE_MODELS: set[str] = set()
+
+# ADR: model ids learned at runtime where forcing tool_choice itself fails (a provider error
+# unrelated to "not supported" wording, e.g. Mistral Pixtral's "doesn't support the
+# toolConfig.toolChoice.tool field") | without this, every later call would repeat the same failed
+# round trip; the unforced "no tool call" result (parsed=None) is the safe fallback either way.
+_FORCE_REJECTED_MODELS: set[str] = set()
+
 
 def _model_key(model: Any) -> str:
     return str(getattr(model, "model_id", None) or getattr(model, "model", None) or "")
@@ -77,12 +89,24 @@ def _is_tool_choice_rejection(exc: BaseException) -> bool:
     return "tool_choice" in text and "not supported" in text
 
 
-def _with_auto_tool_choice(model: Any) -> Any:
+def _with_tool_choice_values(model: Any, values: tuple[str, ...]) -> Any:
     try:
-        return model.model_copy(update={"supports_tool_choice_values": ("auto",)})
+        return model.model_copy(update={"supports_tool_choice_values": values})
     except Exception:  # ADR: non-pydantic test doubles | set the attribute in place instead
-        model.supports_tool_choice_values = ("auto",)
+        model.supports_tool_choice_values = values
         return model
+
+
+def _with_auto_tool_choice(model: Any) -> Any:
+    return _with_tool_choice_values(model, ("auto",))
+
+
+def _with_forced_tool_choice(model: Any) -> Any:
+    # ADR: ("tool", "any") | langchain_aws's own table prefers a named "tool" choice when present
+    # (see _with_structured_output_function_calling), so this matches what an already-supported
+    # model (e.g. Claude, Nova) would compute for itself -- forcing it preemptively changes nothing
+    # for those, and gives an unlisted model (e.g. Ergo) the same forced call.
+    return _with_tool_choice_values(model, ("tool", "any"))
 
 
 def _fill_parsed_from_text(schema: type, result: Any) -> Any:
@@ -102,49 +126,100 @@ def _fill_parsed_from_text(schema: type, result: Any) -> Any:
 
 
 class _StructuredModel:
-    """``with_structured_output(schema, include_raw=True)`` that survives a rejected tool_choice."""
+    """``with_structured_output(schema, include_raw=True)`` that survives:
+
+    - a forced ``tool_choice`` Bedrock rejects (Opus 5.5: retries with ``auto``), and
+    - a model ``langchain_aws`` has no capability entry for, which gets no ``tool_choice`` at
+      all and can reply with prose instead of calling the tool (Amazon Ergo: retries forced).
+
+    Both are learned per model id after the first occurrence, so later calls go straight to the
+    working mode instead of repeating a failed or wasted round trip.
+    """
 
     def __init__(self, model: Any, schema: type) -> None:
         self._model = model
         self._schema = schema
 
-    def _bound(self, auto: bool) -> Any:
-        model = _with_auto_tool_choice(self._model) if auto else self._model
+    def _mode(self) -> str:
+        key = _model_key(self._model)
+        if key in _FORCE_TOOL_CHOICE_MODELS:
+            return "force"
+        if key in _AUTO_TOOL_CHOICE_MODELS:
+            return "auto"
+        return "default"
+
+    def _bound(self, mode: str) -> Any:
+        if mode == "auto":
+            model = _with_auto_tool_choice(self._model)
+        elif mode == "force":
+            model = _with_forced_tool_choice(self._model)
+        else:
+            model = self._model
         return model.with_structured_output(self._schema, include_raw=True)
 
-    def _note_rejection(self, exc: BaseException) -> None:
+    def _learn(self, outcome: set[str], event: str, exc: BaseException | None = None) -> None:
         key = _model_key(self._model)
         if key:
-            _AUTO_TOOL_CHOICE_MODELS.add(key)
-        logger.warning({"event": "structured_tool_choice_fallback", "schema": self._schema.__name__,
-                        "model_id": key, "error_type": type(exc).__name__})
+            outcome.add(key)
+        logger.warning({"event": event, "schema": self._schema.__name__, "model_id": key,
+                        "error_type": type(exc).__name__ if exc is not None else None})
 
     def invoke(self, messages: Any, *args: Any, **kwargs: Any) -> Any:
-        auto = _model_key(self._model) in _AUTO_TOOL_CHOICE_MODELS
+        mode = self._mode()
         try:
-            result = self._bound(auto).invoke(messages, *args, **kwargs)
+            result = self._bound(mode).invoke(messages, *args, **kwargs)
         except Exception as exc:
-            if auto or not _is_tool_choice_rejection(exc):
+            if mode != "default" or not _is_tool_choice_rejection(exc):
                 raise
-            self._note_rejection(exc)
-            auto = True
-            result = self._bound(True).invoke(messages, *args, **kwargs)
-        return _fill_parsed_from_text(self._schema, result) if auto else result
+            self._learn(_AUTO_TOOL_CHOICE_MODELS, "structured_tool_choice_fallback", exc)
+            mode = "auto"
+            result = self._bound(mode).invoke(messages, *args, **kwargs)
+        else:
+            raw = result.get("raw") if isinstance(result, dict) else None
+            already_parsed = isinstance(result, dict) and result.get("parsed") is not None
+            key = _model_key(self._model)
+            if (mode == "default" and not already_parsed and not getattr(raw, "tool_calls", None)
+                    and key not in _FORCE_REJECTED_MODELS):
+                # Nothing parsed and no tool call at all (not a validation failure on a real tool
+                # call -- that is the repair/salvage path's job, not this one): an unlisted model
+                # may ignore the unforced choice. Force it once -- but the already-successful
+                # unforced result (`result`, safe to return as is) must survive if forcing itself
+                # fails; a provider's rejection wording varies (unlike Opus 5.5's), so any
+                # exception here is caught, not just an `_is_tool_choice_rejection` match.
+                try:
+                    forced = self._bound("force").invoke(messages, *args, **kwargs)
+                except Exception as exc:
+                    if key:
+                        _FORCE_REJECTED_MODELS.add(key)
+                    logger.warning({"event": "structured_tool_choice_force_rejected",
+                                    "schema": self._schema.__name__, "model_id": key,
+                                    "error_type": type(exc).__name__})
+                else:
+                    self._learn(_FORCE_TOOL_CHOICE_MODELS, "structured_tool_choice_force")
+                    mode, result = "force", forced
+        # ADR: unconditional | a no-op whenever `result["parsed"]` is already set or `raw` has a
+        # tool call (the common, already-successful case); only acts on the genuine "nothing
+        # parsed, no tool call" leftover -- including the default-mode result kept above when
+        # forcing itself failed, where the original reply's text may still hold parseable JSON.
+        return _fill_parsed_from_text(self._schema, result)
 
     def stream(self, messages: Any, *args: Any, **kwargs: Any):
-        auto = _model_key(self._model) in _AUTO_TOOL_CHOICE_MODELS
+        # ADR: only the rejection->auto fallback applies here, not the no-tool-call->force retry |
+        # a model that calls no tool mid-stream may already have had partial prose shown to the
+        # user (B115 streaming), and restarting the stream would duplicate or contradict it.
+        mode = "auto" if self._mode() == "force" else self._mode()
         started = False
         try:
-            for part in self._bound(auto).stream(messages, *args, **kwargs):
+            for part in self._bound(mode).stream(messages, *args, **kwargs):
                 started = True
                 yield part
             return
         except Exception as exc:
             # A rejected tool_choice fails before the first chunk; never replay a stream midway.
-            if auto or started or not _is_tool_choice_rejection(exc):
+            if mode == "auto" or started or not _is_tool_choice_rejection(exc):
                 raise
-            self._note_rejection(exc)
-        yield from self._bound(True).stream(messages, *args, **kwargs)
+            self._learn(_AUTO_TOOL_CHOICE_MODELS, "structured_tool_choice_fallback", exc)
+        yield from self._bound("auto").stream(messages, *args, **kwargs)
 
 
 def structured_model(model: Any, schema: type) -> _StructuredModel:

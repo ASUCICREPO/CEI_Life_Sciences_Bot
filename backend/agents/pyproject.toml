@@ -14,7 +14,7 @@ dependencies = [
     "cryptography",  # RS256 verification of Cognito access tokens (shared/runtime/identity.py)
     "jinja2",
     "langchain",
-    "langchain-aws",
+    "langchain-aws>=1.10.0",
     "langgraph",
     "langgraph-checkpoint-aws",
     "pydantic",
