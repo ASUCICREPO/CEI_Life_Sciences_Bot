@@ -171,6 +171,7 @@ def _resume_result_envelope(session_id: str, result: Dict[str, Any]) -> Dict[str
             "ui": build_research_surface(
                 text, surface_id="research-final", retrieved_results=retrieved,
                 document=result.get("response_document"),
+                unavailable_sources=result.get("unavailable_sources"),
             ).model_dump(mode="json"),
         }
     trace_text = _format_trace(result.get("trace", []))
@@ -181,6 +182,7 @@ def _resume_result_envelope(session_id: str, result: Dict[str, Any]) -> Dict[str
         "ui": build_research_surface(
             text, surface_id="research-final", retrieved_results=retrieved,
             document=result.get("response_document"),
+            unavailable_sources=result.get("unavailable_sources"),
         ).model_dump(mode="json"),
     }
 
@@ -312,6 +314,7 @@ async def invoke(payload, context, session: AuthorizedSession):  # noqa: ANN001
         "synthesis": "",
         "response_document": None,
         "trace": [],
+        "unavailable_sources": None,
     }
 
     log.info(f"Research agent invoked: session={session_id}, mode={mode}")
@@ -332,6 +335,7 @@ async def invoke(payload, context, session: AuthorizedSession):  # noqa: ANN001
                 surface_id="research-final",
                 retrieved_results=retrieved,
                 document=result.get("response_document"),
+                unavailable_sources=result.get("unavailable_sources"),
             ).model_dump(mode="json"),
         }
         await end_turn(saver=None if persistent else saver, user_id=user_id, session_id=session_id, envelope=response, prompt=prompt)
@@ -349,6 +353,7 @@ async def invoke(payload, context, session: AuthorizedSession):  # noqa: ANN001
             surface_id="research-final",
             retrieved_results=retrieved,
             document=result.get("response_document"),
+            unavailable_sources=result.get("unavailable_sources"),
         ).model_dump(mode="json"),
     }
     # stores `text` (not `result`): the trace is diagnostic output, not conversation content
@@ -388,7 +393,7 @@ async def _begin_stream_research(context, session, prompt, mode, model_id):
                        "triage_plan": None, "clarification_answer": None, "clarified": False,
                        "retrieved_results": [], "synthesis": "",
                        "response_document": None, "trace": [], "stream": True,
-                       "grounding_pending": False}
+                       "grounding_pending": False, "unavailable_sources": None}
             config = {"configurable": {"thread_id": session.session_id, "actor_id": session.user_id}}
             async for frame in _stream_research(graph, initial, config, context, session, prompt, saver, persistent):
                 yield frame
@@ -504,7 +509,8 @@ async def _stream_research(graph, initial_state, graph_config, context, session,
         text = final_ai_text(final_state.get("messages", [])) or "No response generated."
         retrieved = final_state.get("retrieved_results", [])
         surface = build_research_surface(text, surface_id=surface_id, retrieved_results=retrieved,
-                                         document=final_state.get("response_document")).model_dump(mode="json")
+                                         document=final_state.get("response_document"),
+                                         unavailable_sources=final_state.get("unavailable_sources")).model_dump(mode="json")
         surface, preview_final, grounding = _stream_surface(
             surface, final_state.get("response_document"), preview_text, pending_components)
         # Rewriting the presenter graph must preserve the complete 1.1 contract,

@@ -18,9 +18,12 @@ def test_deployed_source_never_bypasses_gateway(monkeypatch, direct_mode):
     tool.fetch.assert_not_called()
 
 
-def test_research_does_not_suppress_gateway_unavailable(monkeypatch):
+def test_research_degrades_instead_of_dying_on_gateway_unavailable(monkeypatch):
+    """Fix: a single unavailable source must no longer kill the whole turn (no direct-mode
+    fallback is still asserted above -- this only covers retrieve()'s per-source handling)."""
     tool = Mock(source_type=SourceType.PUBMED)
     tool.invoke.side_effect = GatewayUnavailableError("unavailable")
     monkeypatch.setattr(nodes, "ALL_DATA_SOURCE_TOOLS", [tool])
-    with pytest.raises(GatewayUnavailableError):
-        nodes.retrieve({"query": "test", "triage_plan": None})
+    response = nodes.retrieve({"query": "test", "triage_plan": None})
+    assert response["retrieved_results"] == []
+    assert response["unavailable_sources"] == [{"source": "PubMed", "reason": "failed"}]

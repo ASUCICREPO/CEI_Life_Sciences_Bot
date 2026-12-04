@@ -22,6 +22,20 @@ class GatewayUnavailableError(RuntimeError):
     """A deployed agent cannot use a data source without the Gateway transport."""
 
 
+class SourceUnavailableError(RuntimeError):
+    """A single data source could not be used for this request (Gateway denied or failed).
+
+    Distinct from `GatewayUnavailableError`: the Gateway transport itself is fine, only this
+    source call failed. Callers (research `retrieve()`) catch this to degrade one source
+    instead of failing the whole turn.
+    """
+
+    def __init__(self, message: str, *, source_type: SourceType, reason: str) -> None:
+        super().__init__(message)
+        self.source_type = source_type
+        self.reason = reason
+
+
 class DataSourceResult(BaseModel):
     source_type: SourceType
     results: list[dict[str, Any]]
@@ -55,7 +69,7 @@ class DataSourceTool(ABC):
             # The context is populated only after checking the M2M token against the
             # authenticated user and session. Never fall back to local HTTP or Lambda.
             from shared.tools.gateway_context import current_gateway_token
-            from shared.tools.gateway_mcp import GatewayCallError, call_gateway_tool
+            from shared.tools.gateway_mcp import GatewayCallError, GatewayDeniedError, call_gateway_tool
 
             token = current_gateway_token()
             endpoint = os.environ.get("CEI_TOOL_GATEWAY_URL", "")
@@ -72,8 +86,17 @@ class DataSourceTool(ABC):
                 raise GatewayUnavailableError("The data source gateway is unavailable.")
             try:
                 return DataSourceResult.model_validate(call_gateway_tool(endpoint, token, source_id, self._build_payload(**params)))
+            # ADR: denial/failure become SourceUnavailableError, not GatewayUnavailableError | a deployed agent
+            # still never falls back to direct HTTP/Lambda (that branch above is untouched); only a per-source
+            # failure is now distinguishable so one source can degrade a turn instead of killing it
+            except GatewayDeniedError:
+                raise SourceUnavailableError(
+                    "Access to this data source was denied.", source_type=self.source_type, reason="denied"
+                ) from None
             except GatewayCallError:
-                raise GatewayUnavailableError("The data source gateway could not complete the request.") from None
+                raise SourceUnavailableError(
+                    "The data source gateway could not complete the request.", source_type=self.source_type, reason="failed"
+                ) from None
         if self._direct_mode:
             return self.fetch(**params)
         if self._lambda_client is None:

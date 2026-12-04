@@ -9,6 +9,17 @@ from langgraph.graph.message import add_messages
 from pydantic import BaseModel, ConfigDict
 
 
+def merge_unavailable_sources(left: list[dict] | None, right: list[dict] | None) -> list[dict]:
+    """Reducer for ``unavailable_sources`` (B116): append within a turn, reset on ``None``.
+
+    ADR: a plain ``operator.add`` would carry one turn's notices into every later turn of a
+    checkpointed thread | each runtime entry point passes ``None`` in its initial state to reset.
+    """
+    if right is None:
+        return []
+    return [*(left or []), *right]
+
+
 class AgentMode(StrEnum):
     SCIENCE = "science"
     BUSINESS = "business"
