@@ -43,7 +43,7 @@ export function loadToolSchemas(): ToolSchemaEntry[] {
 export const webSearchToolArn = (stack: cdk.Stack) =>
   `arn:${stack.partition}:bedrock-agentcore:${stack.region}:aws:tool/web-search.v1`;
 
-export const sourceScopeName =(sourceId: string) => `src.${sourceId}`;
+export const sourceScopeName = (sourceId: string) => `src.${sourceId}`;
 export const fullScope = (scopeName: string) => `${TOOL_RESOURCE_SERVER_ID}/${scopeName}`;
 
 /** B69: Cedar `like "*scope*"` is a substring match, so no scope name may sit inside another. */
