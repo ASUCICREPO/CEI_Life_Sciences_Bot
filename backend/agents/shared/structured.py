@@ -1,8 +1,9 @@
 """Best-effort structured model calls that never raise.
 
-Contract: ``model`` is a plain (unbound) chat model. This helper binds
-``with_structured_output(schema, include_raw=True)`` itself on every call, so
-callers pass a fresh ``get_model(...)`` result and never touch the binding.
+Contract: ``model`` is a plain (unbound) chat model. This helper binds the schema
+itself on every call through ``structured_model`` (which survives a rejected forced
+``tool_choice``), so callers pass a fresh ``get_model(...)`` result and never touch
+the binding.
 """
 
 from __future__ import annotations
@@ -39,7 +40,121 @@ def _get_raw_args(raw: AIMessage | None) -> dict[str, Any] | None:
                 return None
             if isinstance(decoded, dict):
                 return decoded
-    return None
+    return _json_from_text(raw)
+
+
+def _json_from_text(raw: AIMessage | None) -> dict[str, Any] | None:
+    """Decode a JSON object the model wrote as text instead of a tool call.
+
+    ADR: models that reject a forced ``tool_choice`` (for example Opus 5.5) are called with
+    ``auto`` | the model may then answer with the JSON object as text, optionally in a fence.
+    """
+    from shared.response_text import content_text
+
+    text = content_text(getattr(raw, "content", None)).strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        decoded = json.loads(text[start:end + 1])
+    except ValueError:
+        return None
+    return decoded if isinstance(decoded, dict) else None
+
+
+# ADR: model ids learned at runtime to reject a forced tool_choice | langchain_aws assumes every
+# Claude model accepts tool_choice "tool", but Bedrock returns a ValidationException for some
+# (Opus 5.5); remembering the id avoids a failed round trip on every later structured call.
+_AUTO_TOOL_CHOICE_MODELS: set[str] = set()
+
+
+def _model_key(model: Any) -> str:
+    return str(getattr(model, "model_id", None) or getattr(model, "model", None) or "")
+
+
+def _is_tool_choice_rejection(exc: BaseException) -> bool:
+    text = str(exc)
+    return "tool_choice" in text and "not supported" in text
+
+
+def _with_auto_tool_choice(model: Any) -> Any:
+    try:
+        return model.model_copy(update={"supports_tool_choice_values": ("auto",)})
+    except Exception:  # ADR: non-pydantic test doubles | set the attribute in place instead
+        model.supports_tool_choice_values = ("auto",)
+        return model
+
+
+def _fill_parsed_from_text(schema: type, result: Any) -> Any:
+    """With ``auto`` tool choice there may be no tool call; parse a JSON text reply instead."""
+    if not isinstance(result, dict) or result.get("parsed") is not None:
+        return result
+    raw = result.get("raw")
+    if getattr(raw, "tool_calls", None):
+        return result
+    args = _json_from_text(raw)
+    if args is None or not hasattr(schema, "model_validate"):
+        return result
+    try:
+        return {**result, "parsed": schema.model_validate(args), "parsing_error": None}
+    except Exception as exc:
+        return {**result, "parsed": None, "parsing_error": exc}
+
+
+class _StructuredModel:
+    """``with_structured_output(schema, include_raw=True)`` that survives a rejected tool_choice."""
+
+    def __init__(self, model: Any, schema: type) -> None:
+        self._model = model
+        self._schema = schema
+
+    def _bound(self, auto: bool) -> Any:
+        model = _with_auto_tool_choice(self._model) if auto else self._model
+        return model.with_structured_output(self._schema, include_raw=True)
+
+    def _note_rejection(self, exc: BaseException) -> None:
+        key = _model_key(self._model)
+        if key:
+            _AUTO_TOOL_CHOICE_MODELS.add(key)
+        logger.warning({"event": "structured_tool_choice_fallback", "schema": self._schema.__name__,
+                        "model_id": key, "error_type": type(exc).__name__})
+
+    def invoke(self, messages: Any, *args: Any, **kwargs: Any) -> Any:
+        auto = _model_key(self._model) in _AUTO_TOOL_CHOICE_MODELS
+        try:
+            result = self._bound(auto).invoke(messages, *args, **kwargs)
+        except Exception as exc:
+            if auto or not _is_tool_choice_rejection(exc):
+                raise
+            self._note_rejection(exc)
+            auto = True
+            result = self._bound(True).invoke(messages, *args, **kwargs)
+        return _fill_parsed_from_text(self._schema, result) if auto else result
+
+    def stream(self, messages: Any, *args: Any, **kwargs: Any):
+        auto = _model_key(self._model) in _AUTO_TOOL_CHOICE_MODELS
+        started = False
+        try:
+            for part in self._bound(auto).stream(messages, *args, **kwargs):
+                started = True
+                yield part
+            return
+        except Exception as exc:
+            # A rejected tool_choice fails before the first chunk; never replay a stream midway.
+            if auto or started or not _is_tool_choice_rejection(exc):
+                raise
+            self._note_rejection(exc)
+        yield from self._bound(True).stream(messages, *args, **kwargs)
+
+
+def structured_model(model: Any, schema: type) -> _StructuredModel:
+    """Bind ``schema`` for structured output, falling back to ``auto`` tool choice when needed.
+
+    Use this instead of ``model.with_structured_output(schema, include_raw=True)``. It returns the
+    same ``{"raw", "parsed", "parsing_error"}`` dict from ``invoke`` and the same parts from
+    ``stream``.
+    """
+    return _StructuredModel(model, schema)
 
 
 def _repair_stringified_fields(schema: type, raw: AIMessage | None) -> Any | None:
@@ -193,11 +308,11 @@ def invoke_structured(
     ``parsed`` value -- so callers can fall back to a plain-text path.
     """
     try:
-        structured_model = model.with_structured_output(schema, include_raw=True)
+        bound = structured_model(model, schema)
         if on_prose_delta is None:
-            result = structured_model.invoke(messages)
+            result = bound.invoke(messages)
         else:
-            result = _stream_structured(structured_model, schema, messages, on_prose_delta)
+            result = _stream_structured(bound, schema, messages, on_prose_delta)
     except Exception as exc:  # ADR: catch-all | callers need a guaranteed fallback, never a crash
         logger.warning({"event": "invoke_structured_error", "schema": schema.__name__, "error_type": type(exc).__name__})
         return None, None, type(exc).__name__

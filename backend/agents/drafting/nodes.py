@@ -35,7 +35,7 @@ from shared.runtime.conversation import prior_conversation_segments, user_turn_w
 from shared.runtime.guarded_input import content_blocks, user_turn, Guarded
 from shared.schemas.response_blocks import ResponseDocument
 from shared.state import TraceEntry
-from shared.structured import invoke_structured
+from shared.structured import invoke_structured, structured_model
 from shared.tools.attachments_kb import retrieve_attachments
 from shared.tools.chart import CHART_FORMATS, ChartSpec, ChartTool, place_charts
 from shared.tools.code_interpreter import CodeInterpreterTool
@@ -227,7 +227,7 @@ def route_request(state: DraftingState) -> dict[str, Any]:
     query = last_human_message(state)
     state_summary, outline_pending = _route_state_summary(state)
 
-    model = get_model().with_structured_output(RouteDecision, include_raw=True)
+    model = structured_model(get_model(), RouteDecision)
     raw = model.invoke(
         [
             {"role": "system", "content": _ROUTE_SYSTEM.format(state_summary=state_summary)},
@@ -407,7 +407,7 @@ def research_guidelines(state: DraftingState) -> dict[str, Any]:
         state, query, before=f"Document type: {doc_type.value}\nUser request: ", after=user_suffix
     )
 
-    model = get_model().with_structured_output(GuidelinePlan, include_raw=True)
+    model = structured_model(get_model(), GuidelinePlan)
     raw_result = model.invoke(
         [
             {"role": "system", "content": _GUIDELINES_TRIAGE_SYSTEM + (
@@ -501,7 +501,7 @@ def research_guidelines(state: DraftingState) -> dict[str, Any]:
     )
 
     # ADR: user_text=False | only retrieved evidence (or a static fallback string) goes to the model here
-    extraction_model = get_model(user_text=False).with_structured_output(GuidelinesExtraction, include_raw=True)
+    extraction_model = structured_model(get_model(user_text=False), GuidelinesExtraction)
     extraction_result = extraction_model.invoke(
         [
             {"role": "system", "content": extraction_system},
@@ -555,7 +555,7 @@ def plan_research(state: DraftingState) -> dict[str, Any]:
     doc_type = state["document_type"]
     sources = "\n".join(f"- {v}" for v in _source_descriptions().values())
 
-    model = get_model().with_structured_output(_ResearchPlan, include_raw=True)
+    model = structured_model(get_model(), _ResearchPlan)
     raw = model.invoke(
         [
             {
@@ -1325,7 +1325,7 @@ Fill x and series ONLY with numbers that are written in the draft. Never invent,
 Only identify genuinely valuable charts — not decorative ones. Return an empty list if no charts would meaningfully improve the document."""
 
     # ADR: user_text=False | only the agent's own drafted text goes to the model here, no user-typed text
-    model = get_model(user_text=False).with_structured_output(_ChartOpportunities, include_raw=True)
+    model = structured_model(get_model(user_text=False), _ChartOpportunities)
     raw = model.invoke(
         [
             {"role": "system", "content": _CHART_DETECTION_SYSTEM},
