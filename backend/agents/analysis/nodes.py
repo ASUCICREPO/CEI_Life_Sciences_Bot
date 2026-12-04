@@ -28,7 +28,7 @@ from shared.schemas.response_blocks import (
 from shared.runtime.conversation import prior_conversation_segments, user_turn_with_history
 from shared.runtime.guarded_input import Guarded, content_blocks
 from shared.state import TraceEntry
-from shared.structured import invoke_structured
+from shared.structured import invoke_structured, structured_model
 from shared.tools.attachments_kb import retrieve_attachments
 from shared.tools.base import DataSourceResult
 from shared.tools.data_sources import ALL_DATA_SOURCE_TOOLS, source_label
@@ -275,7 +275,7 @@ def gather(state: AnalysisState) -> dict[str, Any]:
     )
     parsed: GatherQueries | None = None
     try:
-        model = get_model().with_structured_output(GatherQueries, include_raw=True)
+        model = structured_model(get_model(), GatherQueries)
         raw_result = model.invoke([
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_turn_with_history(state, query, before="User request: ")},
