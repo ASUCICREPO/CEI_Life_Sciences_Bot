@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import operator
 from enum import StrEnum
+from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict
 
 from shared.schemas.response_blocks import ResponseDocument
-from shared.state import BaseAgentState
+from shared.state import BaseAgentState, merge_unavailable_sources
 from shared.tools.base import DataSourceResult
 
 
@@ -54,6 +56,8 @@ class AnalysisState(BaseAgentState):
     scope_revision: int
     scope_correction: str | None
     retrieved_results: list[DataSourceResult]
+    # Fix: denied/failed/unsupported sources degrade the turn instead of ending it (B116).
+    unavailable_sources: Annotated[list[dict], merge_unavailable_sources]
     findings: list[str]
     comparisons: list[Comparison]
     report: str

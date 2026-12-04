@@ -427,20 +427,55 @@ def _build_evidence_components(citations: list[CitationDescriptor], total_citati
     ]
 
 
+def _build_unavailable_callout(
+    unavailable_sources: Sequence[Mapping[str, str]] | None, retrieved_results: Sequence[object]
+) -> CalloutComponent | None:
+    """Fix: deterministic top-of-answer notice when one or more sources were denied/failed/unsupported."""
+    if not unavailable_sources:
+        return None
+    from shared.tools.data_sources import source_label
+
+    names = list(dict.fromkeys(
+        item.get("source") for item in unavailable_sources
+        if isinstance(item, Mapping) and item.get("source")
+    ))
+    if not names:
+        return None
+    available = list(dict.fromkeys(
+        source_label(getattr(result, "source_type"))
+        for result in retrieved_results
+        if getattr(result, "source_type", None) is not None
+        and (getattr(result, "results", None) or getattr(result, "citations", None))
+    ))
+    content = f"Not available for this request: {', '.join(names)}."
+    if available:
+        content += f" This answer uses: {', '.join(available)}."
+    return CalloutComponent(id="source-availability", tone="warning", content=content)
+
+
 def build_research_surface(
     text: str,
     *,
     surface_id: str,
     retrieved_results: Sequence[object],
     document: ResponseDocument | None = None,
+    unavailable_sources: Sequence[Mapping[str, str]] | None = None,
 ) -> CEIUISurface:
-    """Build a research surface with deduplicated, bounded evidence."""
+    """Build a research surface with deduplicated, bounded evidence.
+
+    # ADR: the availability Callout is added only on the structured-document path | the legacy
+    # text-only path already carries cite()'s notice sentence in `text` itself (B116); adding the
+    # Callout there too would show the same notice twice.
+    """
     citations, total_citations = _collect_citations(retrieved_results)
     evidence_components = _build_evidence_components(citations, total_citations)
 
     if document is not None:
+        availability_callout = _build_unavailable_callout(unavailable_sources, retrieved_results)
         try:
-            return _build_research_document_surface(surface_id, document, citations, evidence_components)
+            return _build_research_document_surface(
+                surface_id, document, citations, evidence_components, availability_callout
+            )
         except ValidationError:
             logger.warning({"event": "research_document_surface_fallback"})
 
@@ -548,6 +583,7 @@ def _build_research_document_surface(
     document: ResponseDocument,
     citations: list[CitationDescriptor],
     evidence_components: list[object],
+    availability_callout: CalloutComponent | None = None,
 ) -> CEIUISurface:
     citation_by_id = {citation.citation_id: citation for citation in citations}
     known_citation_ids = set(citation_by_id)
@@ -574,6 +610,9 @@ def _build_research_document_surface(
     if document.open_questions:
         components.append(_build_open_questions_callout(document.open_questions))
         answer_children.append("open-questions")
+    if availability_callout is not None:
+        components.append(availability_callout)
+        answer_children.insert(0, availability_callout.id)
 
     components.append(ColumnComponent(id="answer-col", children=answer_children))
     components.append(
@@ -589,7 +628,10 @@ def _build_research_document_surface(
     return CEIUISurface(surface_id=surface_id, root_id="root", components=components)
 
 
-def _build_research_legacy_surface(text: str, surface_id: str, evidence_components: list[object]) -> CEIUISurface:
+def _build_research_legacy_surface(
+    text: str, surface_id: str, evidence_components: list[object]
+) -> CEIUISurface:
+    # ADR: no availability Callout here | cite()'s notice sentence is already the first line of `text` (B116)
     body = strip_references_tail(text)
     sections = split_markdown_sections(body)
 
@@ -617,7 +659,8 @@ def _build_research_legacy_surface(text: str, surface_id: str, evidence_componen
         components.append(CardComponent(id=card_id, title=heading, children=[markdown_id]))
         section_card_ids.append(card_id)
 
-    components.append(ColumnComponent(id="answer-col", children=section_card_ids))
+    answer_children = list(section_card_ids)
+    components.append(ColumnComponent(id="answer-col", children=answer_children))
     components.append(
         TabsComponent(
             id="root",

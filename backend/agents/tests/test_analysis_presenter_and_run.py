@@ -44,6 +44,27 @@ def test_build_analysis_surface_legacy_text_is_valid() -> None:
     assert surface.version == "1.1"
 
 
+def test_build_analysis_surface_shows_unavailable_callout() -> None:
+    # B116: the deterministic availability Callout is added on the structured-document path
+    # (shared.presenters.cei_ui.build_research_surface -- see its own ADR comment).
+    document = ResponseDocument(
+        title="Analysis",
+        summary="Summary",
+        key_metrics=[],
+        sections=[ResponseSection(heading="Findings", blocks=[ProseBlock(kind="prose", markdown="Finding. [PMID:1]")])],
+    )
+    surface = build_analysis_surface(
+        "ignored",
+        surface_id="analysis-final",
+        retrieved_results=_retrieved_results(),
+        document=document,
+        unavailable_sources=[{"source": "ChEMBL", "reason": "denied"}],
+    )
+    callout = next(c for c in surface.components if c.id == "source-availability")
+    assert callout.type == "Callout"
+    assert "ChEMBL" in callout.content
+
+
 def test_build_analysis_surface_document_is_valid() -> None:
     document = ResponseDocument(
         title="Analysis",

@@ -27,7 +27,7 @@ from shared.schemas.response_blocks import ResponseDocument
 from shared.state import TraceEntry
 from shared.structured import invoke_structured
 from shared.tools.hitl.inline_functions import PlanStepInput, build_plan_approval_surface
-from shared.response_text import content_text
+from shared.response_text import invoke_prose
 from shared.utils import extract_tokens, get_model, last_human_message
 
 logger = logging.getLogger(__name__)
@@ -396,13 +396,18 @@ def synthesize(state: PipelineState) -> dict[str, Any]:
             error = type(exc).__name__
 
     trace.append(TraceEntry(stage="SYNTHESIZE_FALLBACK", detail=f"mode={mode} | error={error}"))
-    model = get_model()
-    response = model.invoke([
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_content},
-    ])
-    synthesis_text = content_text(response.content)
-    in_tok, out_tok = extract_tokens(response)
+    synthesis_text, response = invoke_prose(
+        lambda max_tokens: get_model(max_tokens=max_tokens),
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ],
+        max_tokens=_SYNTHESIS_MAX_TOKENS,
+    )
+    if not synthesis_text.strip():
+        # ADR: never return an empty answer | step outputs are summarized in-line, not re-digested here
+        synthesis_text = "The model did not return a synthesis. Try again."
+    in_tok, out_tok = extract_tokens(response) if response is not None else (0, 0)
     trace.append(TraceEntry(stage="SYNTHESIZE", detail=f"mode={mode} | response_length={len(synthesis_text)}", input_tokens=in_tok, output_tokens=out_tok))
     logger.info({"event": "synthesize_complete", "structured": False})
     return {

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from shared.config import config
+from shared.schemas.citation import SourceType
 from shared.tools.base import DataSourceTool
 from shared.tools.data_sources.biorxiv import BioRxivTool
 from shared.tools.data_sources.chembl import ChEMBLTool
@@ -46,6 +47,46 @@ ALL_DATA_SOURCE_TOOLS: list[DataSourceTool] = [
     OpenFDATool(direct_mode=config.data_sources_direct_invoke),
     PatentsViewTool(direct_mode=config.data_sources_direct_invoke),
 ]
+
+
+# Human-readable names, reused by research prompts/presenters so one name is never spelled two ways.
+_SOURCE_LABELS: dict[SourceType, str] = {
+    SourceType.PUBMED: "PubMed",
+    SourceType.CLINICAL_TRIALS: "ClinicalTrials.gov",
+    SourceType.BIORXIV: "bioRxiv",
+    SourceType.MEDRXIV: "medRxiv",
+    SourceType.CHEMBL: "ChEMBL",
+    SourceType.OPEN_TARGETS: "Open Targets",
+    SourceType.CMS_COVERAGE: "CMS Coverage Database",
+    SourceType.ICD10: "ICD-10",
+    SourceType.NPI_REGISTRY: "NPI Registry",
+    SourceType.PUBCHEM: "PubChem",
+    SourceType.OPENFDA: "openFDA",
+    SourceType.PATENTSVIEW: "USPTO PatentsView",
+    SourceType.WEB: "Web search",
+    SourceType.ATTACHMENTS: "Attachments",
+}
+
+# Fix: nearest-available substitutes tried when a selected/requested source is denied, fails, or
+# is not a source we support at all (e.g. Scopus, Embase, UniProt land on these via triage).
+SUBSTITUTE_SOURCES: dict[SourceType, tuple[SourceType, ...]] = {
+    SourceType.BIORXIV: (SourceType.MEDRXIV, SourceType.PUBMED),
+    SourceType.MEDRXIV: (SourceType.BIORXIV, SourceType.PUBMED),
+    SourceType.PUBMED: (SourceType.BIORXIV, SourceType.MEDRXIV),
+    SourceType.CHEMBL: (SourceType.PUBCHEM, SourceType.OPEN_TARGETS),
+    SourceType.PUBCHEM: (SourceType.CHEMBL,),
+    SourceType.OPEN_TARGETS: (SourceType.CHEMBL, SourceType.PUBMED),
+    SourceType.CLINICAL_TRIALS: (SourceType.PUBMED, SourceType.MEDRXIV),
+    SourceType.OPENFDA: (SourceType.CLINICAL_TRIALS, SourceType.PUBMED),
+    SourceType.PATENTSVIEW: (SourceType.PUBMED,),
+    SourceType.CMS_COVERAGE: (SourceType.ICD10,),
+    SourceType.ICD10: (SourceType.CMS_COVERAGE, SourceType.PUBMED),
+    SourceType.NPI_REGISTRY: (SourceType.CMS_COVERAGE,),
+}
+
+
+def source_label(source: SourceType) -> str:
+    return _SOURCE_LABELS.get(source, source.value)
 
 
 def all_langchain_tools() -> list:

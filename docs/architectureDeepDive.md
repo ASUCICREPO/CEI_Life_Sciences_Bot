@@ -145,7 +145,7 @@ Four specialist agents plus the tool-agent runtime, all Python LangGraph applica
 Each specialist agent has science-mode and business-mode system prompt variants, set per chat and changeable mid-chat. Users select their preferred Bedrock model per chat — any Bedrock model, not only Anthropic models — subject to a configurable global blocklist; there is no per-user model restriction.
 
 **HITL points (B72, F13).** All four points below pause with a LangGraph `interrupt` and resume through `POST /ui-actions`. A resume returns one JSON envelope, not SSE. The shared resume helper is `shared/runtime/hitl_turn.py`. Live AWS verification is still necessary.
-- Research — a clarifying question when triage finds no suitable source, or sets `TriagePlan.ambiguous`. It asks once (`clarified`). On the stream path, `main.py` ends the stream with a terminal `hitl_request`.
+- Research — a clarifying question when triage finds no suitable source, or sets `TriagePlan.ambiguous`. It asks once (`clarified`). On the stream path, `main.py` ends the stream with a terminal `hitl_request`. A named-but-unsupported database (for example Scopus, Embase) does not trigger this clarify pause (B116): triage records it in `TriagePlan.requested_unavailable`, the agent continues with the supported sources or a substitute set, and the answer names the unavailable source in one sentence.
 - Drafting — outline approval before the full draft. There is no draft-review pause; a revision request is a new chat turn.
 - Analysis — scope confirmation (competitors, market, jurisdiction) before analysis starts.
 - Pipeline Manager — plan approval. Its in-process sub-runs skip the Research clarify (`clarified: True`) and the Drafting outline approval (`skip_outline_approval: True`).

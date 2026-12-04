@@ -352,3 +352,31 @@ def test_plain_detail_strips_markdown_and_caps_length() -> None:
     long = nodes._plain_detail("word " * 100, limit=20)
     assert len(long) == 20 and long.endswith("…")
     assert nodes._plain_detail(None) == ""
+
+
+# ── synthesize: a structured-output failure never returns an empty answer ───
+
+
+def test_synthesize_fallback_never_empty_when_model_returns_nothing(monkeypatch) -> None:
+    monkeypatch.setattr(nodes, "invoke_structured", lambda *a, **k: (None, None, "parse failed"))
+
+    model = Mock()
+    model.invoke.return_value = AIMessage(content="")
+    monkeypatch.setattr(nodes, "get_model", lambda *a, **k: model)
+
+    result = nodes.synthesize(_state())
+
+    assert result["synthesis"] == "The model did not return a synthesis. Try again."
+    assert any(e.stage == "SYNTHESIZE_FALLBACK" for e in result["trace"])
+
+
+def test_synthesize_fallback_uses_prose_when_model_returns_text(monkeypatch) -> None:
+    monkeypatch.setattr(nodes, "invoke_structured", lambda *a, **k: (None, None, "parse failed"))
+
+    model = Mock()
+    model.invoke.return_value = AIMessage(content="Combined answer.")
+    monkeypatch.setattr(nodes, "get_model", lambda *a, **k: model)
+
+    result = nodes.synthesize(_state())
+
+    assert result["synthesis"] == "Combined answer."

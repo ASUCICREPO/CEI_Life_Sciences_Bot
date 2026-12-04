@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import operator
 from enum import StrEnum
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict
 
 from shared.schemas.response_blocks import ResponseDocument
-from shared.state import BaseAgentState
+from shared.state import BaseAgentState, merge_unavailable_sources
 
 
 class DocumentType(StrEnum):
@@ -53,3 +54,6 @@ class DraftingState(BaseAgentState):
     chart_data: dict[str, Any]
     chart_instructions: str | None
     exports: list[dict]
+    # Fix: each entry {"source": label, "reason": "denied"|"failed"|...}; accumulated across
+    # research_guidelines and research_subagent with the same `trace` reducer (B116, drafting side).
+    unavailable_sources: Annotated[list[dict], merge_unavailable_sources]

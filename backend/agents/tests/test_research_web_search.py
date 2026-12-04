@@ -10,7 +10,6 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from unittest.mock import Mock
 
-import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
 from research.nodes import (
@@ -166,7 +165,9 @@ def test_retrieve_web_failure_is_logged_and_does_not_crash_the_turn(monkeypatch)
     assert "ERROR" in response["trace"][0].detail
 
 
-def test_retrieve_web_gateway_unavailable_propagates(monkeypatch):
+def test_retrieve_web_gateway_unavailable_degrades_to_unavailable_sources(monkeypatch):
+    # Fix: a Gateway failure for one source must degrade, not kill the turn (B116) -- web is no
+    # longer an exception to research's general per-source degrade rule.
     monkeypatch.setattr("research.nodes.web_search_enabled", lambda: True)
 
     def fake_call(query: str, max_results: int = 5):
@@ -174,10 +175,13 @@ def test_retrieve_web_gateway_unavailable_propagates(monkeypatch):
 
     monkeypatch.setattr("research.nodes.call_web_search", fake_call)
     monkeypatch.setattr("research.nodes.ALL_DATA_SOURCE_TOOLS", [])
+    monkeypatch.setattr("research.nodes.retrieve_attachments", lambda *a, **k: None)
 
     plan = TriagePlan(selected_sources=[SourceType.WEB], source_queries={"web": "q"}, reasoning="test")
-    with pytest.raises(GatewayUnavailableError):
-        retrieve({"query": "q", "triage_plan": plan})
+    response = retrieve({"query": "q", "triage_plan": plan})
+
+    assert response["retrieved_results"] == []
+    assert {"source": "Web search", "reason": "failed"} in response["unavailable_sources"]
 
 
 def test_retrieve_web_mixed_with_a_failing_data_source_keeps_both_results(monkeypatch):

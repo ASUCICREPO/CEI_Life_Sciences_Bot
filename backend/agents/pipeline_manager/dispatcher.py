@@ -18,7 +18,7 @@ from shared.response_text import final_ai_text
 from shared.schemas.response_blocks import ResponseDocument
 from shared.state import TraceEntry
 from shared.streaming.trace_redaction import redacts_trace_output
-from shared.tools.base import DataSourceResult
+from shared.tools.base import DataSourceResult, GatewayUnavailableError, SourceUnavailableError
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +107,11 @@ class InProcessDispatcher:
                     long_term_context,
                 )
             return StepOutcome(status="failed", error=f"unknown agent {step.agent!r}")
+        except (SourceUnavailableError, GatewayUnavailableError) as exc:
+            # ADR: a source outage degrades this step, not the whole run (B116) | the step result
+            # shape (StepOutcome.text) allows a "completed" step with a public note instead of a failure.
+            logger.error({"event": "dispatch_step_source_unavailable", "step_id": step.step_id, "agent": step.agent, "error_type": type(exc).__name__})
+            return StepOutcome(status="completed", text="A data source was not available for this step.")
         except Exception as exc:  # ADR: catch-all | one bad step must not crash the pipeline run
             logger.error({"event": "dispatch_step_error", "step_id": step.step_id, "agent": step.agent, "error_type": type(exc).__name__})
             return StepOutcome(status="failed", error=repr(exc))

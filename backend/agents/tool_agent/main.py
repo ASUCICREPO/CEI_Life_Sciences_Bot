@@ -15,7 +15,7 @@ from shared.runtime.history import begin_turn, end_turn
 from shared.runtime.identity import UnauthenticatedError, verify_gateway_token
 from shared.runtime.session_guard import AuthorizedSession, guarded_entrypoint
 from shared.tools.gateway_context import current_gateway_token, gateway_request_context, gateway_verifier
-from tool_agent.graph import SourceUnavailableError, compile_graph
+from tool_agent.graph import SourceUnavailableError, compile_graph, unavailable_source_message
 from tool_agent.profile import load_profile
 
 app = create_app()
@@ -45,10 +45,11 @@ def authorize_grant(token: str, verifier, profile, user_id: str, session_id: str
 async def invoke(payload, context, session: AuthorizedSession):
     if os.environ.get("CEI_REQUIRE_TOOL_GATEWAY", "").lower() != "true":
         raise UnauthenticatedError("Gateway enforcement is required")
+    raw_source_id = payload.get("source_id")
     try:
-        profile = load_profile(payload.get("source_id"))
+        profile = load_profile(raw_source_id)
     except ValueError:
-        return {"status": "error", "message": "Unknown or unavailable source."}
+        return {"status": "error", "message": unavailable_source_message(raw_source_id)}
     prompt = payload.get("prompt")
     if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 20_000:
         return {"status": "error", "message": "A valid prompt is required."}
@@ -60,7 +61,7 @@ async def invoke(payload, context, session: AuthorizedSession):
         try:
             graph = compile_graph(profile, checkpointer())
         except SourceUnavailableError:
-            return {"status": "error", "message": "This source is not available yet."}
+            return {"status": "error", "message": unavailable_source_message(profile.source_id)}
         config = build_invocation_config(source_thread(session.session_id, profile.source_id), session.user_id)
         # Do not rehydrate a different source's chat history into this source-bound checkpoint.
         await begin_turn(user_id=session.user_id, session_id=session.session_id, prompt=prompt,
