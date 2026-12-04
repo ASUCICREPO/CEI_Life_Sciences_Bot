@@ -26,6 +26,8 @@ All four specialist agents plus the tool-agent runtime are Python LangGraph appl
 
 **HITL points (B72):** a clarifying question when `triage` finds no suitable source or the request is ambiguous, in place of the current silent PubMed fallback. Research can also ask the user multiple-choice or long free-text questions at any point via `ask_user_question`/`get_user_input`. Not wired into the graph today (`shared/tools/hitl/inline_functions.py` exist generically; no node calls them) — gap, planned F13.
 
+Named-but-unsupported database (B116): when `triage` finds a requested source that is not a supported source (for example Scopus, Embase), it does not count as "no suitable source" and does not trigger the clarify pause above. `triage` records it in `TriagePlan.requested_unavailable`, the agent continues with the supported sources (plus substitutes if needed), and the answer states which source was unavailable.
+
 **Checkpointer:** target `AgentCoreMemorySaver` (B28). Current: `InMemorySaver` in `main.py`, with a hand-rolled LRU eviction (`_thread_ids`, limit 128) — gap.
 
 **Sync vs. async:** target — sync over SSE normally; async when the triage step's estimate exceeds 10 minutes (B23/B79), decided once from the triage estimate before any streaming starts (no mid-run handoff). Current: always synchronous, local `graph.ainvoke()`, no estimator — gap.
