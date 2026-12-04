@@ -39,7 +39,11 @@ export function loadToolSchemas(): ToolSchemaEntry[] {
   return JSON.parse(fs.readFileSync(path.join(LAMBDAS_DIR, 'data-source-tool-schemas.json'), 'utf-8'));
 }
 
-export const sourceScopeName = (sourceId: string) => `src.${sourceId}`;
+/** B44: AWS-owned resource the Gateway role must be allowed to call `InvokeWebSearch` on. */
+export const webSearchToolArn = (stack: cdk.Stack) =>
+  `arn:${stack.partition}:bedrock-agentcore:${stack.region}:aws:tool/web-search.v1`;
+
+export const sourceScopeName =(sourceId: string) => `src.${sourceId}`;
 export const fullScope = (scopeName: string) => `${TOOL_RESOURCE_SERVER_ID}/${scopeName}`;
 
 /** B69: Cedar `like "*scope*"` is a substring match, so no scope name may sit inside another. */
@@ -244,12 +248,19 @@ export class ToolGateway extends Construct {
         actions: [
           'bedrock-agentcore:AuthorizeAction',
           'bedrock-agentcore:PartiallyAuthorizeActions',
-          // B44: required for the Gateway role to invoke the Web Search built-in connector target
-          ...(props.webSearchEnabled ? ['bedrock-agentcore:InvokeWebSearch'] : []),
         ],
         resources: [policyEngine.attrPolicyEngineArn, stack.formatArn({ service: 'bedrock-agentcore', resource: 'gateway', resourceName: '*' })],
       }),
     );
+    if (props.webSearchEnabled) {
+      // B44: the Web Search connector authorizes the Gateway role against the AWS-owned tool ARN
+      // (account `aws`), not the gateway or policy-engine ARN -- a grant on gateway/* gives
+      // "Execution role is not authorized for connector web-search" on every call.
+      gatewayRole.addToPolicy(new iam.PolicyStatement({
+        actions: ['bedrock-agentcore:InvokeWebSearch'],
+        resources: [webSearchToolArn(stack)],
+      }));
+    }
 
     this.gateway = new agentcore.CfnGateway(this, 'Gateway', {
       name: 'cei-tools',
