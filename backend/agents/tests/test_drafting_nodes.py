@@ -12,6 +12,7 @@ from drafting.nodes import (
     export_documents,
     plan_visuals,
     research_guidelines,
+    research_subagent,
     revise,
 )
 from drafting.state import DocumentType
@@ -23,7 +24,7 @@ from shared.schemas.response_blocks import (
     ResponseDocument,
     ResponseSection,
 )
-from shared.tools.base import DataSourceResult
+from shared.tools.base import DataSourceResult, GatewayUnavailableError, SourceUnavailableError
 
 
 def _sample_document(title: str = "Grant Proposal") -> ResponseDocument:
@@ -362,3 +363,125 @@ def test_research_guidelines_handles_no_attachments(monkeypatch) -> None:
     result = research_guidelines(state)
 
     assert any("attachments | results=0" in t.detail for t in result["trace"])
+
+
+# ── draft()/revise(): the prose fallback must never hand back an empty draft (B11x) ────────
+
+
+def test_draft_prose_fallback_uses_findings_digest_when_model_returns_empty(monkeypatch) -> None:
+    structured_model = Mock()
+    structured_model.invoke.return_value = {"parsed": None, "raw": None, "parsing_error": "no tool call"}
+    model = Mock()
+    model.with_structured_output.return_value = structured_model
+    model.invoke.return_value = AIMessage(content="")
+    monkeypatch.setattr("drafting.nodes.get_model", lambda *a, **k: model)
+
+    state = _base_draft_state(
+        research_findings=[{"question": "What works?", "answer": "Drug X helps."}]
+    )
+    result = draft(state)
+
+    assert result["draft_document"] is None
+    assert "Drug X helps." in result["draft"]
+    assert result["draft"] != ""
+    assert any(t.stage == "DRAFT_FALLBACK" for t in result["trace"])
+
+
+def test_draft_prose_fallback_short_sentence_when_no_findings(monkeypatch) -> None:
+    structured_model = Mock()
+    structured_model.invoke.return_value = {"parsed": None, "raw": None, "parsing_error": "no tool call"}
+    model = Mock()
+    model.with_structured_output.return_value = structured_model
+    model.invoke.return_value = AIMessage(content="")
+    monkeypatch.setattr("drafting.nodes.get_model", lambda *a, **k: model)
+
+    result = draft(_base_draft_state())
+
+    assert result["draft"] == "The model did not return a draft. Try again."
+
+
+def test_draft_fallback_system_prompt_includes_availability_note(monkeypatch) -> None:
+    structured_model = Mock()
+    structured_model.invoke.return_value = {"parsed": None, "raw": None, "parsing_error": "no tool call"}
+    model = Mock()
+    model.with_structured_output.return_value = structured_model
+    model.invoke.return_value = AIMessage(content="Draft text.")
+    monkeypatch.setattr("drafting.nodes.get_model", lambda *a, **k: model)
+
+    state = _base_draft_state(unavailable_sources=[{"source": "PubMed", "reason": "failed"}])
+    draft(state)
+
+    system_prompt = model.invoke.call_args.args[0][0]["content"]
+    assert "Source availability" in system_prompt
+    assert "PubMed" in system_prompt
+
+
+def test_revise_prose_fallback_uses_findings_digest_when_model_returns_empty(monkeypatch) -> None:
+    structured_model = Mock()
+    structured_model.invoke.return_value = {"parsed": None, "raw": None, "parsing_error": "no tool call"}
+    model = Mock()
+    model.with_structured_output.return_value = structured_model
+    model.invoke.return_value = AIMessage(content="")
+    monkeypatch.setattr("drafting.nodes.get_model", lambda *a, **k: model)
+
+    state = _base_draft_state(
+        draft="# Grant Proposal\n\nAim 1.",
+        revision_feedback="Add a budget section.",
+        research_findings=[{"question": "What works?", "answer": "Drug X helps."}],
+    )
+    result = revise(state)
+
+    assert "Drug X helps." in result["draft"]
+    assert result["draft"] != ""
+
+
+# ── research_guidelines()/research_subagent(): unavailable-source tracking (B116, drafting) ─
+
+
+def test_research_guidelines_records_unavailable_source_on_tool_error(monkeypatch) -> None:
+    failing_tool = Mock(source_type=SourceType.PUBMED)
+    failing_tool.invoke.side_effect = SourceUnavailableError(
+        "denied", source_type=SourceType.PUBMED, reason="denied"
+    )
+    monkeypatch.setattr("drafting.nodes.ALL_DATA_SOURCE_TOOLS", [failing_tool])
+    monkeypatch.setattr("drafting.nodes.retrieve_attachments", lambda *a, **k: None)
+    _guideline_models(monkeypatch, GuidelinesExtraction(guidelines=[]))
+
+    state = {
+        "messages": [HumanMessage(content="Draft a grant about aspirin.")],
+        "document_type": DocumentType.GRANT,
+        "long_term_context": [],
+    }
+    result = research_guidelines(state)
+
+    assert result["unavailable_sources"] == [{"source": "PubMed", "reason": "denied"}]
+
+
+def test_research_subagent_tracks_unavailable_sources_from_exceptions_and_subruns(monkeypatch) -> None:
+    import research.graph as research_graph_module
+
+    class _BatchGraph:
+        def batch(self, inputs, **_kwargs):
+            return [
+                {
+                    "messages": [AIMessage(content="Answer 1")],
+                    "trace": [],
+                    "unavailable_sources": [{"source": "PubMed", "reason": "failed"}],
+                },
+                GatewayUnavailableError("down"),
+            ]
+
+    monkeypatch.setattr(research_graph_module, "compile_graph", lambda **_: _BatchGraph())
+
+    state = {
+        "research_questions": ["Q1", "Q2"],
+        "session_id": "session-a",
+        "user_id": "user-a",
+        "mode": "science",
+        "long_term_context": [],
+    }
+    result = research_subagent(state)
+
+    assert {"source": "PubMed", "reason": "failed"} in result["unavailable_sources"]
+    assert any(item["source"] == "Research question 2" for item in result["unavailable_sources"])
+    assert result["research_findings"] == [{"question": "Q1", "answer": "Answer 1"}]

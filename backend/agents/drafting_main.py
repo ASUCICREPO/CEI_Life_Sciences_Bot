@@ -404,6 +404,7 @@ async def invoke(payload, context, session: AuthorizedSession):  # noqa: ANN001
         "guidelines": [],
         "research_questions": [],
         "research_findings": [],
+        "unavailable_sources": None,  # B116: reset the per-turn notice list
         "outline": "",
         "outline_revision": 0,
         "outline_approved": False,

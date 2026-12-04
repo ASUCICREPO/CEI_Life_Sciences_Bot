@@ -39,9 +39,9 @@ from shared.structured import invoke_structured
 from shared.tools.attachments_kb import retrieve_attachments
 from shared.tools.chart import CHART_FORMATS, ChartSpec, ChartTool, place_charts
 from shared.tools.code_interpreter import CodeInterpreterTool
-from shared.tools.data_sources import ALL_DATA_SOURCE_TOOLS
+from shared.tools.data_sources import ALL_DATA_SOURCE_TOOLS, source_label
 from shared.tools.export import ExportTool
-from shared.response_text import content_text
+from shared.response_text import content_text, invoke_prose
 from shared.utils import extract_tokens, get_model, last_human_message
 
 logger = logging.getLogger(__name__)
@@ -430,6 +430,7 @@ def research_guidelines(state: DraftingState) -> dict[str, Any]:
     # Retrieve from data source tools
     tool_map = {t.source_type: t for t in ALL_DATA_SOURCE_TOOLS}
     context_parts: list[str] = []
+    unavailable: list[dict] = []
 
     for source in sources:
         tool = tool_map.get(source)
@@ -455,7 +456,10 @@ def research_guidelines(state: DraftingState) -> dict[str, Any]:
                     "count": len(result.results),
                 }
             )
+        # Fix: one failed guideline source must degrade, not drop silently -- record it so the
+        # draft/revise prompts can tell the user, same pattern as research's retrieve() (B116).
         except Exception as exc:
+            reason = getattr(exc, "reason", "failed")
             logger.error(
                 {
                     "event": "guideline_retrieve_error",
@@ -469,6 +473,7 @@ def research_guidelines(state: DraftingState) -> dict[str, Any]:
                     detail=f"{source.value} | query={search_query!r} | ERROR",
                 )
             )
+            unavailable.append({"source": source_label(source), "reason": reason})
 
     # B110: deterministic per-chat attachments retrieval, once per turn alongside the fixed source map.
     attachment_result = retrieve_attachments(
@@ -522,7 +527,7 @@ def research_guidelines(state: DraftingState) -> dict[str, Any]:
             "guidelines": len(guidelines),
         }
     )
-    return {"guidelines": guidelines, "trace": trace_entries}
+    return {"guidelines": guidelines, "trace": trace_entries, "unavailable_sources": unavailable}
 
 
 _MAX_RESEARCH_QUESTIONS = 3
@@ -643,9 +648,15 @@ def research_subagent(state: DraftingState) -> dict[str, Any]:
 
     findings: list[dict] = []
     trace_entries: list[TraceEntry] = []
+    unavailable: list[dict] = []
     for i, (question, result) in enumerate(zip(questions, results), start=1):
         if isinstance(result, Exception):
+            # Fix: record the failure so draft/revise can tell the user, instead of a silent drop
+            # (SourceUnavailableError/GatewayUnavailableError/other -- same reason convention as
+            # research's retrieve(), B116).
             logger.error({"event": "research_subagent_error", "error_type": type(result).__name__})
+            reason = getattr(result, "reason", "failed")
+            unavailable.append({"source": f"Research question {i}", "reason": reason})
             trace_entries.append(
                 TraceEntry(
                     stage="RESEARCH_SUBAGENT", detail=f"#{i} {question!r} — ERROR: {result!r}"
@@ -655,6 +666,9 @@ def research_subagent(state: DraftingState) -> dict[str, Any]:
         messages = result.get("messages", [])
         answer = content_text(messages[-1].content) if messages else ""
         findings.append({"question": question, "answer": answer})
+        # Propagate this sub-run's own per-source failures (triage/retrieve already degraded
+        # them instead of raising) so the parent draft also notes them once.
+        unavailable.extend(result.get("unavailable_sources", []) or [])
         # Keep the subagent's own steps and token usage visible in the drafting trace
         for sub in result.get("trace", []):
             trace_entries.append(
@@ -679,7 +693,7 @@ def research_subagent(state: DraftingState) -> dict[str, Any]:
             "findings": len(findings),
         }
     )
-    return {"research_findings": findings, "trace": trace_entries}
+    return {"research_findings": findings, "trace": trace_entries, "unavailable_sources": unavailable}
 
 
 def _findings_block(findings: list[dict]) -> str:
@@ -693,6 +707,39 @@ def _findings_block(findings: list[dict]) -> str:
     for f in findings:
         parts.append(f"### Question: {f['question']}\n{f['answer']}")
     return "\n\n".join(parts)
+
+
+def _availability_note(state: DraftingState) -> str:
+    # ADR: same shape/wording pattern as research's _availability_note | B116, applied to drafting
+    names = list(dict.fromkeys(
+        item.get("source") for item in state.get("unavailable_sources", []) or []
+        if isinstance(item, dict) and item.get("source")
+    ))
+    if not names:
+        return ""
+    return (
+        "\n\nSource availability: " + ", ".join(names) + " were not available for this request. "
+        "State this in one short sentence, then continue using the other sources. "
+        "Do not give setup or configuration steps."
+    )
+
+
+def _findings_fallback_text(findings: list[dict]) -> str:
+    """Deterministic draft text built from the Research Agent's findings (B11x).
+
+    Used only when the model returns no draft text at all after retries, so a turn never
+    ends with an empty draft. `research_findings` entries are plain Q&A dicts, not citation
+    objects, so this builds its own short digest rather than `shared.response_text.evidence_digest`.
+    """
+    if not findings:
+        return ""
+    lines = ["The model did not return a draft. These are the research findings gathered for this document:"]
+    for f in findings:
+        question = str(f.get("question", "")).strip()
+        answer = str(f.get("answer", "")).strip()
+        if question or answer:
+            lines.append(f"- {question}: {answer}" if question else f"- {answer}")
+    return "\n".join(lines) if len(lines) > 1 else ""
 
 
 _OUTLINE_SYSTEM = """\
@@ -945,6 +992,7 @@ def draft(state: DraftingState) -> dict[str, Any]:
     findings = state.get("research_findings", [])
     outline_text = state.get("outline", "")
     recalled = render_untrusted_memories(state.get("long_term_context", []))
+    availability_note = _availability_note(state)
 
     loader = PromptLoader(agent_templates_dir=_DRAFTING_TEMPLATES_DIR)
 
@@ -976,7 +1024,7 @@ def draft(state: DraftingState) -> dict[str, Any]:
         document_type=doc_type.value,
         guidelines=guidelines,
         structured_blocks=True,
-    ) + memory_rule
+    ) + memory_rule + availability_note
     on_prose_delta = None
     if state.get("stream"):
         from langgraph.config import get_stream_writer
@@ -1043,17 +1091,25 @@ def draft(state: DraftingState) -> dict[str, Any]:
         )
     )
 
-    # Existing prose path, unchanged except for the memory_rule suffix.
-    system_prompt = loader.system_prompt(mode, document_type=doc_type.value, guidelines=guidelines) + memory_rule
-    model = get_model()
-    response = model.invoke(
+    # Existing prose path, unchanged except for the memory_rule/availability_note suffix.
+    system_prompt = (
+        loader.system_prompt(mode, document_type=doc_type.value, guidelines=guidelines)
+        + memory_rule + availability_note
+    )
+    draft_text, response = invoke_prose(
+        lambda max_tokens: get_model(max_tokens=max_tokens),
         [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_content},
-        ]
+        ],
+        max_tokens=_DRAFT_MAX_TOKENS,
     )
-    draft_text = _strip_plot_code(content_text(response.content))
-    in_tok, out_tok = extract_tokens(response)
+    draft_text = _strip_plot_code(draft_text)
+    # Fix: a draft must never come back empty -- fall back to a deterministic findings digest,
+    # then to a short sentence (B11x).
+    if not draft_text.strip():
+        draft_text = _findings_fallback_text(findings) or "The model did not return a draft. Try again."
+    in_tok, out_tok = extract_tokens(response) if response is not None else (0, 0)
 
     trace_entries.append(
         TraceEntry(
@@ -1081,6 +1137,7 @@ def revise(state: DraftingState) -> dict[str, Any]:
     current_draft = state.get("draft", "")
     feedback = state.get("revision_feedback", "")
     findings = state.get("research_findings", [])
+    availability_note = _availability_note(state)
 
     loader = PromptLoader(agent_templates_dir=_DRAFTING_TEMPLATES_DIR)
 
@@ -1106,7 +1163,7 @@ def revise(state: DraftingState) -> dict[str, Any]:
         document_type=doc_type.value,
         guidelines=guidelines,
         structured_blocks=True,
-    )
+    ) + availability_note
     on_prose_delta = None
     if state.get("stream"):
         from langgraph.config import get_stream_writer
@@ -1168,17 +1225,24 @@ def revise(state: DraftingState) -> dict[str, Any]:
         )
     )
 
-    # Existing prose path, unchanged.
-    system_prompt = loader.system_prompt(mode, document_type=doc_type.value, guidelines=guidelines)
-    model = get_model()
-    response = model.invoke(
+    # Existing prose path, unchanged except for the availability_note suffix.
+    system_prompt = (
+        loader.system_prompt(mode, document_type=doc_type.value, guidelines=guidelines) + availability_note
+    )
+    revised_text, response = invoke_prose(
+        lambda max_tokens: get_model(max_tokens=max_tokens),
         [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_content},
-        ]
+        ],
+        max_tokens=_DRAFT_MAX_TOKENS,
     )
-    revised_text = _strip_plot_code(content_text(response.content))
-    in_tok, out_tok = extract_tokens(response)
+    revised_text = _strip_plot_code(revised_text)
+    # Fix: a revision must never come back empty -- fall back to a deterministic findings digest,
+    # then to a short sentence (B11x).
+    if not revised_text.strip():
+        revised_text = _findings_fallback_text(findings) or "The model did not return a draft. Try again."
+    in_tok, out_tok = extract_tokens(response) if response is not None else (0, 0)
 
     trace_entries.append(
         TraceEntry(
