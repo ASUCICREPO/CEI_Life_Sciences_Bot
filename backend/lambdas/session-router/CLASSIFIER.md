@@ -8,8 +8,10 @@ those assumptions or expose routes whose runtimes are unavailable.
 
 To activate it:
 
-1. Configure a deployment-fixed Bedrock model ID which supports the specified
-   Converse tool choice, a Guardrail ID and version, and least-privilege model
+1. Configure a deployment-fixed Bedrock model ID which supports Converse tool
+   use (the request uses `toolChoice: auto` and sends no `temperature`, because
+   some models, for example Claude Opus 5.5, reject a forced tool choice and
+   `temperature` with a ValidationException), a Guardrail ID and version, and least-privilege model
    and Guardrail IAM permissions for the Router. The model is independent of the
    user's chat-model setting. Provision a Guardrail whose PII/PHI filtering masks
    user input only (B51a); the exact entity list remains an implementation item.
@@ -18,8 +20,10 @@ To activate it:
    Forward explicit absence of `task_type` to the Router only after the remaining
    steps are available. Avoid logging prompts, output, tokens or guardrail details.
 3. Call `classify` with the fixed model and mandatory Guardrail configuration.
-   Model errors, invalid output, missing configuration and Guardrail interventions
-   must terminate safely without routing or minting a token. The helper's current
+   A Guardrail intervention must terminate safely without routing or minting a
+   token. Model errors, invalid output and missing configuration route to the
+   deterministic default (Research, the `live-research` route) and log
+   `outcome=fallback`; the Research runtime applies its own Guardrail. The helper's current
    low-confidence default is `0.7`; test and tune it with live fixture evaluation.
 4. For confidence below the threshold, persist a CEI UI ChoicePicker with all four
    specialist options and end the turn. Accept the selected value only in the

@@ -20,13 +20,13 @@ from pathlib import Path
 from typing import Any
 
 import boto3
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 # ADR: make sibling classifier.py importable regardless of caller | Rationale: AWS Lambda already puts this
 # directory on sys.path, but the pytest harness loads this file via importlib (spec_from_file_location),
 # which does not; this insertion is a no-op in Lambda and required under pytest.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from classifier import AGENTS, GuardrailIntervened, classify  # noqa: E402
+from classifier import AGENTS, ClassificationError, GuardrailIntervened, classify  # noqa: E402
 
 from shared.config import D3_BLOCKED_MODEL_PATTERNS
 from shared.persistence.active_runs import ActiveRunRepository, ConcurrencyLimitError
@@ -49,6 +49,9 @@ _RUNTIME_URL_ENV = {
     "pipeline_manager": "PIPELINE_RUNTIME_URL",
 }
 DEFAULT_CONFIDENCE_THRESHOLD = 0.7
+# If the free-text classifier fails (model/config error, Bedrock error, invalid output), route to this
+# deterministic default instead of failing the turn with 503. Research is the same route as `live-research`.
+CLASSIFIER_FALLBACK_AGENT = "research"
 # F9/B80: the ChoicePicker turn ends without a run; the pending choice outlives it in the Active-Run table
 # (same table as the realtime/background leases -- not a new table) until UiActions consumes or it expires.
 ROUTE_CHOICE_TTL_SECONDS = 600
@@ -201,6 +204,7 @@ def handler(event: Any, _context: Any) -> dict[str, Any]:
                 agent = route_agent
             else:
                 stage = "classify"
+                classification = None
                 try:
                     classification = classify(
                         message, client=bedrock_client(), model_id=os.environ.get("CEI_ROUTER_MODEL_ID", ""),
@@ -208,20 +212,27 @@ def handler(event: Any, _context: Any) -> dict[str, Any]:
                         guardrail_version=os.environ.get("CEI_GUARDRAIL_VERSION", ""),
                     )
                 except GuardrailIntervened:
+                    # Never fall back past a guardrail block: the message itself is refused.
                     return {"status": 400, "code": "invalid_request", "message": "This message cannot be processed."}
-                # Any other ClassificationError (bad config, model/guardrail failure, invalid output) bubbles
-                # to the generic `except Exception` below: 503, fail closed, never routes or mints a token.
+                except (ClassificationError, ClientError, BotoCoreError) as exc:
+                    # Bad config, Bedrock error (for example ValidationException) or invalid output: route by the
+                    # deterministic default, the same Research route as `live-research`. The specialist runtime
+                    # still applies its own guardrail to every model call.
+                    log("fallback", exc)
+                if classification is None:
+                    agent = CLASSIFIER_FALLBACK_AGENT
+                else:
+                    agent = classification.agent
                 try:
                     threshold = float(os.environ.get("CEI_ROUTER_CONFIDENCE_THRESHOLD", ""))
                 except ValueError:
                     threshold = DEFAULT_CONFIDENCE_THRESHOLD
-                if classification.needs_choice(threshold):
+                if classification is not None and classification.needs_choice(threshold):
                     surface_id = f"router-choice-{run_id}"
                     stage = "persist_pending_choice"
                     store_pending_choice(user_id, session_id, message=message, mode=mode, surface_id=surface_id)
                     return {"status": 200, "run_id": run_id, "session_id": session_id, "user_id": user_id,
                             "choice_required": True, "surface_id": surface_id}
-                agent = classification.agent
 
         # Never report a destination available until its runtime is actually wired (checked before any
         # lease/token is spent, same as a missing-configuration failure elsewhere in this handler).

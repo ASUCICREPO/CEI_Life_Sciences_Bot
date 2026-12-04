@@ -60,3 +60,26 @@ def test_guardrail_intervention_does_not_route():
 def test_invalid_or_unknown_result_fails_closed(response):
     with pytest.raises(classifier.ClassificationError):
         run(Mock(converse=Mock(return_value=response)))
+
+
+def test_request_shape_works_with_models_that_reject_forced_tool_choice_and_temperature():
+    # 2026-12-01 outage: Claude Opus 5.5 returned ValidationException for tool_choice "tool" and for
+    # `temperature`. The request must use `auto` tool choice and send no temperature.
+    client = Mock(converse=Mock(return_value=output()))
+    run(client)
+    args = client.converse.call_args.kwargs
+    assert args["toolConfig"]["toolChoice"] == {"auto": {}}
+    assert "temperature" not in args["inferenceConfig"]
+    assert "select_specialist" in args["system"][0]["text"]
+
+
+def test_text_before_the_tool_call_is_accepted():
+    response = output("analysis", 0.8)
+    response["output"]["message"]["content"].insert(0, {"text": "Choosing a specialist."})
+    assert run(Mock(converse=Mock(return_value=response))).agent == "analysis"
+
+
+def test_text_only_reply_fails_closed():
+    response = {"output": {"message": {"content": [{"text": "research"}]}}}
+    with pytest.raises(classifier.ClassificationError):
+        run(Mock(converse=Mock(return_value=response)))
